@@ -18,18 +18,44 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Sync with upstream
+      - name: Sync with upstream and notify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
         run: |
           UPSTREAM_URL=$(gh api "repos/${{ github.repository }}" --jq '.parent.clone_url')
           if [ -z "$UPSTREAM_URL" ] || [ "$UPSTREAM_URL" = "null" ]; then
             echo "Upstream repository not found."
             exit 1
           fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$UPSTREAM_URL"
           git fetch upstream main
+
+          BEFORE_SHA=$(git rev-parse HEAD)
           git merge upstream/main --no-edit
-          git push origin main
+          AFTER_SHA=$(git rev-parse HEAD)
+
+          if [ "$BEFORE_SHA" != "$AFTER_SHA" ]; then
+            git push origin main
+
+            COMMITS=$(git log --oneline "${BEFORE_SHA}..${AFTER_SHA}" | head -n 5)
+            TITLE="Fork Synced: ${{ github.repository }}"
+            REPO_URL="https://github.com/${{ github.repository }}"
+
+            if [ -n "$BARK_KEY" ]; then
+              PAYLOAD=$(jq -n \
+                --arg key "$BARK_KEY" \
+                --arg title "$TITLE" \
+                --arg body "$COMMITS" \
+                --arg url "$REPO_URL" \
+                '{device_key: $key, title: $title, body: $body, group: "GitHub", url: $url}')
+              curl -s -X POST "https://api.day.app/push" \
+                -H "Content-Type: application/json; charset=utf-8" \
+                -d "$PAYLOAD"
+            fi
+          else
+            echo "Already up to date. No notification sent."
+          fi
