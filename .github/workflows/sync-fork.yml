@@ -2,8 +2,8 @@ name: Auto Sync Fork
 
 on:
   schedule:
-    # Run every 30 minutes
-    - cron: '*/30 * * * *'
+    # Run at minute 13 and 43 past every hour (off-peak)
+    - cron: '13,43 * * * *'
   workflow_dispatch:
     inputs:
       test_notify:
