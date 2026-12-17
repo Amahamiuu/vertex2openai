@@ -27,6 +27,8 @@ from logger import stats, call_recorder
 from error_utils import (
     get_retry_settings,
     _mask_key_short,
+    redact_sensitive_text,
+    sanitize_public_error_message,
     create_openai_error_response,
     _diagnose_express_error,
     extract_upstream_error,
@@ -1410,6 +1412,7 @@ async def execute_unified_completion(
                     cred_label="Studio Cookie 直连",
                     error_code=cookie_err_code,
                     error_message=cookie_err_msg,
+                    admin_error_message=cookie_err_msg,
                 )
                 print(f"❌ [定向实测 - Cookie] 模型={request_obj.model} | {cookie_err_msg}")
                 tracker.finalize_error(cookie_err_code, cookie_err_msg, preflight=True)
@@ -1470,7 +1473,7 @@ async def execute_unified_completion(
                     + ("（且未配置有效 Cookie 兜底）" if cross_fallback else "")
                     + "，请在控制台「通道与凭证」页添加 Express Key。"
                 )
-                _touch_meta(channel="express", error_code=401, error_message=error_msg)
+                _touch_meta(channel="express", error_code=401, error_message=error_msg, admin_error_message=error_msg)
                 print(f"❌ [密钥配置] {error_msg}")
                 tracker.finalize_error(401, error_msg, preflight=True)
                 return JSONResponse(
@@ -1493,7 +1496,7 @@ async def execute_unified_completion(
                         f"已自动跨通道切换至 Express API Key 池兜底。👉 请及时在「通道与凭证」页更新 Cookie！"
                     )
             if not base_targets:
-                _touch_meta(channel="cookie", error_code=cookie_err_code, error_message=cookie_err_msg)
+                _touch_meta(channel="cookie", error_code=cookie_err_code, error_message=cookie_err_msg, admin_error_message=cookie_err_msg)
                 print(f"❌ [Studio 鉴权/配置失败] 模型={request_obj.model} | {cookie_err_msg}")
                 tracker.finalize_error(cookie_err_code, cookie_err_msg, preflight=True)
                 return JSONResponse(
@@ -1756,6 +1759,43 @@ async def execute_unified_completion(
     dead_locations: set[str] = set()
     cycle_saw_express_retryable = False
 
+    def _strip_unsupported_thinking_config(cfg: Any, err: Any) -> Optional[dict]:
+        """当列表外或未知模型报 400 不支持 thinking_level / thinking_config 时，自动剥离对应字段以便立即重试。"""
+        if not isinstance(cfg, dict) or not cfg.get("thinking_config"):
+            return None
+        low = str(err or "").lower()
+        is_lvl_err = any(
+            k in low
+            for k in (
+                "thinking_level is not supported",
+                "thinking level is not supported",
+                'unknown name "thinkinglevel"',
+                "thinkinglevel",
+            )
+        )
+        is_tk_err = is_lvl_err or any(
+            k in low
+            for k in (
+                "thinking is not supported",
+                "thinking_config is not supported",
+                "thinkingconfig is not supported",
+                "does not support thinking",
+            )
+        )
+        if not is_tk_err:
+            return None
+        new_cfg = dict(cfg)
+        tk_old = new_cfg.get("thinking_config")
+        if is_lvl_err and isinstance(tk_old, dict) and "thinking_level" in tk_old:
+            tk_new = {k: v for k, v in tk_old.items() if k != "thinking_level"}
+            if tk_new:
+                new_cfg["thinking_config"] = tk_new
+            else:
+                new_cfg.pop("thinking_config", None)
+        else:
+            new_cfg.pop("thinking_config", None)
+        return new_cfg
+
     def _loc_label(loc: str) -> str:
         return loc if loc else "默认"
 
@@ -1992,7 +2032,7 @@ async def execute_unified_completion(
                                 unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
                                 fake_call_t0 = time.monotonic()
                                 bare_fallback_done = False
-                                max_pin_tries = min(len(location_sequence) + 1, 8) if location_rotation_active else 2
+                                max_pin_tries = min(len(location_sequence) + 2, 9) if location_rotation_active else 3
                                 for _pin_try in range(max_pin_tries):
                                     fake_call_t0 = time.monotonic()
                                     api_call_task = asyncio.create_task(
@@ -2030,6 +2070,11 @@ async def execute_unified_completion(
                                         sampler.add(extract_gemini_chunk_debug_dict(raw_gemini_response))
                                         break
                                     except Exception as e_pin:
+                                        _stripped_tk_fake = _strip_unsupported_thinking_config(unary_cfg, e_pin)
+                                        if _stripped_tk_fake is not None:
+                                            print(f"⚠️ [思考参数兼容] 模型 {model_to_call} 不支持 thinking_level/thinking_config，已自动剥离并重试。")
+                                            unary_cfg = _stripped_tk_fake
+                                            continue
                                         rot_spec = _try_rotate_dead_pin_location(
                                             active_express_loc, e_pin, ctx, target["key_record"], target["label"]
                                         )
@@ -2626,6 +2671,15 @@ async def execute_unified_completion(
                                             continue
                                         raise ValueError(_describe_empty_gemini_response(last_stream_chunk_obj, model_to_call))
                                     except Exception as e_pin_stream:
+                                        _stripped_tk_s = (
+                                            _strip_unsupported_thinking_config(active_stream_cfg, e_pin_stream)
+                                            if (not has_yielded_visible_body and not received_any_stream_chunk)
+                                            else None
+                                        )
+                                        if _stripped_tk_s is not None:
+                                            print(f"⚠️ [思考参数兼容] 模型 {model_to_call} 不支持 thinking_level/thinking_config，已自动剥离并重试。")
+                                            active_stream_cfg = _stripped_tk_s
+                                            continue
                                         _stripped_s_cfg = strip_stream_fc_args_from_config(active_stream_cfg)
                                         if (
                                             not has_yielded_visible_body
@@ -2898,6 +2952,7 @@ async def execute_unified_completion(
 
                         tracker.note_attempt_failure(target, err_code)
                         tracker.finalize_error(err_code, err_formatted)
+                        _touch_meta(error_code=err_code, error_message=err_formatted[:2000], admin_error_message=err_formatted[:2000])
                         stats.add_error()
                         print(f"❌ [流式请求失败] 模型={request_obj.model} | 凭证=[{target['label']}] | HTTP {err_code} | {err_formatted[:2000]}")
                         err_resp = create_openai_error_response(err_code, err_formatted[:2000], "upstream_error")
@@ -2968,7 +3023,7 @@ async def execute_unified_completion(
                     unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
                     ns_call_t0 = time.monotonic()
                     bare_ns_fallback_done = False
-                    max_ns_pin_tries = min(len(location_sequence) + 1, 8) if location_rotation_active else 2
+                    max_ns_pin_tries = min(len(location_sequence) + 2, 9) if location_rotation_active else 3
                     for _pin_try in range(max_ns_pin_tries):
                         ns_call_t0 = time.monotonic()
                         call_task = asyncio.create_task(
@@ -3013,6 +3068,11 @@ async def execute_unified_completion(
                             tracker.finalize_cancelled(partial_output=False)
                             raise
                         except Exception as e_pin_call:
+                            _stripped_tk_ns = _strip_unsupported_thinking_config(unary_cfg, e_pin_call)
+                            if _stripped_tk_ns is not None:
+                                print(f"⚠️ [思考参数兼容] 模型 {model_to_call} 不支持 thinking_level/thinking_config，已自动剥离并重试。")
+                                unary_cfg = _stripped_tk_ns
+                                continue
                             rot_ns_spec = _try_rotate_dead_pin_location(
                                 active_express_loc, e_pin_call, ctx, target["key_record"], target["label"]
                             )
@@ -3249,6 +3309,7 @@ async def execute_unified_completion(
 
             tracker.note_attempt_failure(target, err_code)
             tracker.finalize_error(err_code, err_formatted)
+            _touch_meta(error_code=err_code, error_message=err_formatted[:2000], admin_error_message=err_formatted[:2000])
             # 注意：非流式返回 status_code >= 400 时，main.py 的 stats_tracker_middleware 会统一计 1 次 error
             print(f"❌ [非流式请求失败] 模型={request_obj.model} | 凭证=[{target['label']}] | HTTP {err_code} | {err_formatted[:2000]}")
             return JSONResponse(
@@ -3257,6 +3318,7 @@ async def execute_unified_completion(
             )
 
         tracker.finalize_error(last_err_code, last_err_formatted)
+        _touch_meta(error_code=last_err_code, error_message=last_err_formatted[:2000], admin_error_message=last_err_formatted[:2000])
         return JSONResponse(
             status_code=last_err_code,
             content=create_openai_error_response(last_err_code, last_err_formatted[:2000], "upstream_error"),
